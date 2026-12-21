@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/time.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -57,6 +58,33 @@ static cmu_telemetry_state_t g_state;
 static int g_last_over_state = -1;
 static int g_udp_overspeed = 0;
 static DBusConnection *g_dbus_conn = NULL;
+static int g_singleton_fd = -1;
+#define SINGLETON_LOCK_PATH "/data_persist/cp-hud-mod/.cmu_splim_listener.lock"
+
+static bool acquire_singleton_lock(void) {
+    const char *lock_path = getenv("CMU_LISTENER_LOCK_PATH");
+    if (!lock_path || !*lock_path) lock_path = SINGLETON_LOCK_PATH;
+    g_singleton_fd = open(lock_path, O_RDWR | O_CREAT, 0644);
+    if (g_singleton_fd < 0) {
+        fprintf(stderr, "cmu_splim_listener: cannot open singleton lock (%s)\n", strerror(errno));
+        return false;
+    }
+    if (flock(g_singleton_fd, LOCK_EX | LOCK_NB) != 0) {
+        fprintf(stderr, "cmu_splim_listener: another instance owns singleton lock\n");
+        close(g_singleton_fd);
+        g_singleton_fd = -1;
+        return false;
+    }
+    return true;
+}
+
+static void release_singleton_lock(void) {
+    if (g_singleton_fd >= 0) {
+        (void)flock(g_singleton_fd, LOCK_UN);
+        close(g_singleton_fd);
+        g_singleton_fd = -1;
+    }
+}
 
 /*
  * Evidence clock model.
@@ -672,6 +700,9 @@ static void handle_diag_http_client(int client_fd, const char *splim_path, const
 }
 
 int main(int argc, char **argv) {
+    if (!acquire_singleton_lock()) {
+        return 0;
+    }
     const char *out_path = SPLIM_OUTPUT_PATH;
     const char *tmp_path = SPLIM_TMP_PATH;
     const char *nav_out_path = NAV_OUTPUT_PATH;
@@ -855,5 +886,6 @@ int main(int argc, char **argv) {
         dbus_connection_unref(g_dbus_conn);
         g_dbus_conn = NULL;
     }
+    release_singleton_lock();
     return 0;
 }

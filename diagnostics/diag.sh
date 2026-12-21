@@ -1,25 +1,26 @@
 #!/bin/sh
 # ============================================================================
-#  Mazda CX-5 Deep Diagnostic & System Log Collector (v3.5)
+#  Mazda CX-5 Deep Diagnostic & System Log Collector (v3.7.6-H2.3.2)
 #  Target: Mazda Connect CMU150 (FW 74.00.324)
-#  No underscores in script filename for easy terminal typing.
+#  Read-only diagnostic collector; never modifies HUD/nav/speed behavior.
 # ============================================================================
 
-mount -o rw,remount / 2>/dev/null
-MYDIR=$(dirname "$(readlink -f "$0")")
-mount -o rw,remount "${MYDIR}" 2>/dev/null
-mount -o rw,remount /tmp/mnt/sda1 2>/dev/null
-mount -o rw,remount /tmp/mnt/sdb1 2>/dev/null
+umask 022
+RELEASE_VER="v3.7.6-H2.3.2"
+MYDIR=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")" 2>/dev/null)
+mount -o rw,remount "${MYDIR}" 2>/dev/null || true
+mount -o rw,remount /tmp/mnt/sda1 2>/dev/null || true
+mount -o rw,remount /tmp/mnt/sdb1 2>/dev/null || true
 
 LOGDIR="${MYDIR}/logs"
-mkdir -p "$LOGDIR" 2>/dev/null
+mkdir -p "$LOGDIR" 2>/dev/null || true
 OUT="${LOGDIR}/diag.log"
 
 if ! touch "$OUT" 2>/dev/null; then
     OUT="/tmp/diag.log"
 fi
 
-echo "=== MAZDA CX-5 DEEP HUD & SYSTEM DIAGNOSTIC (v3.5) ===" > "$OUT"
+echo "=== MAZDA CX-5 DEEP HUD & SYSTEM DIAGNOSTIC (${RELEASE_VER}) ===" > "$OUT"
 echo "Capture Time: $(date)" >> "$OUT"
 echo "Uptime: $(uptime 2>&1)" >> "$OUT"
 echo "" >> "$OUT"
@@ -32,18 +33,38 @@ fi
 cat /jci/version.ini 2>/dev/null >> "$OUT"
 echo "" >> "$OUT"
 
-echo "==================== 2. CARPLAY & MOD RUNTIME ====================" >> "$OUT"
+echo "==================== 2. STAGED vs INSTALLED vs LOADED ====================" >> "$OUT"
 CP_PID=$(pgrep -f jciCARPLAY 2>/dev/null | head -n 1)
+LISTENER_PID=$(pidof cmu_splim_listener 2>/dev/null || true)
+PUSHER_PID=$(pidof cmu_log_pusher 2>/dev/null || true)
+echo "Loaded jciCARPLAY PID: ${CP_PID:-none}" >> "$OUT"
+echo "Running cmu_splim_listener PID: ${LISTENER_PID:-none}" >> "$OUT"
+echo "Running cmu_log_pusher PID: ${PUSHER_PID:-none}" >> "$OUT"
 if [ -n "$CP_PID" ]; then
-    echo "Found jciCARPLAY PID: $CP_PID" >> "$OUT"
-    cat "/proc/$CP_PID/cmdline" >> "$OUT"
+    cat "/proc/$CP_PID/cmdline" 2>/dev/null >> "$OUT"
     echo "" >> "$OUT"
-    tr '\0' '\n' < "/proc/$CP_PID/environ" | grep -E "LD_PRELOAD|LD_LIBRARY_PATH" >> "$OUT"
+    tr '\0' '\n' < "/proc/$CP_PID/environ" 2>/dev/null | grep -E "LD_PRELOAD|LD_LIBRARY_PATH" >> "$OUT"
     echo "" >> "$OUT"
     grep -i "libpatch" "/proc/$CP_PID/maps" >> "$OUT" 2>&1
 else
     echo "jciCARPLAY process is NOT running!" >> "$OUT"
 fi
+echo "--- Binary Hashes (Staged USB vs Installed CMU) ---" >> "$OUT"
+for pair in \
+    "libpatch:${MYDIR}/libpatch-blmjcicarplay.so:/data_persist/cp-hud-mod/libpatch-blmjcicarplay.so" \
+    "listener:${MYDIR}/cmu_splim_listener:/data_persist/cp-hud-mod/cmu_splim_listener" \
+    "pusher:${MYDIR}/cmu_log_pusher:/data_persist/cmu_log_pusher"; do
+    label=${pair%%:*}
+    rest=${pair#*:}
+    staged=${rest%%:*}
+    inst=${rest#*:}
+    echo "[$label] staged=$staged" >> "$OUT"
+    [ -f "$staged" ] && md5sum "$staged" >> "$OUT" 2>&1 || echo "  staged missing" >> "$OUT"
+    [ -f "$staged" ] && command -v sha256sum >/dev/null 2>&1 && sha256sum "$staged" >> "$OUT" 2>&1 || true
+    echo "[$label] installed=$inst" >> "$OUT"
+    [ -f "$inst" ] && md5sum "$inst" >> "$OUT" 2>&1 || echo "  installed missing" >> "$OUT"
+    [ -f "$inst" ] && command -v sha256sum >/dev/null 2>&1 && sha256sum "$inst" >> "$OUT" 2>&1 || true
+done
 echo "" >> "$OUT"
 
 echo "==================== 3. HUD SERVICE D-BUS INTROSPECTION ====================" >> "$OUT"
@@ -70,19 +91,28 @@ for cfg in /data/TSR_Feature_Mode.txt /data/vehicleType.txt /data/lds_gps.txt \
 done
 echo "" >> "$OUT"
 
-echo "==================== 5. ACTIVE NETWORK & PORTS ====================" >> "$OUT"
+echo "==================== 5. ACTIVE NETWORK, SOCKETS & PROCESSES ====================" >> "$OUT"
 ifconfig -a >> "$OUT" 2>&1
+(ip addr show 2>/dev/null || true) >> "$OUT" 2>&1
 echo "" >> "$OUT"
-netstat -an 2>/dev/null | grep -E "8888|50505|LISTEN" >> "$OUT" 2>&1
+netstat -an 2>/dev/null | grep -E "8888|8889|8890|50505|LISTEN" >> "$OUT" 2>&1
 echo "" >> "$OUT"
-route -n 2>/dev/null >> "$OUT" 2>&1
+(ip route show 2>/dev/null || route -n 2>/dev/null) >> "$OUT" 2>&1
 echo "" >> "$OUT"
 arp -an 2>/dev/null >> "$OUT" 2>&1
 echo "" >> "$OUT"
+ps 2>/dev/null | grep -E "jciCARPLAY|cmu_splim|splim_udpd|cmu_log_pusher|dbus" >> "$OUT" 2>&1
+echo "" >> "$OUT"
 
-# Read-only raw-speed probe. GetCarSpeed unit/scaling is not documented by the
-# CMU XML, so preserve the unscaled replies for units 0..3 instead of inferring
-# km/h from the listener's normalized debug line alone.
+# Read-only HTTP /diag/all capture (bounded to 64KB)
+HTTP_DIAG_OUT="${LOGDIR}/http_diag_all.txt"
+if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 3 http://127.0.0.1:8889/diag/all 2>/dev/null | head -c 65536 > "$HTTP_DIAG_OUT" || true
+elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 3 -O - http://127.0.0.1:8889/diag/all 2>/dev/null | head -c 65536 > "$HTTP_DIAG_OUT" || true
+fi
+
+# Read-only raw-speed probe.
 RAW_SPEED_LOG="${LOGDIR}/cmu_speed_raw_probe.log"
 if [ -x /usr/bin/dbus-send ] && [ -S /tmp/dbus_service_socket ]; then
     : > "$RAW_SPEED_LOG"
@@ -97,15 +127,14 @@ fi
 
 echo "==================== 6. MOD LOGS & TELEMETRY ====================" >> "$OUT"
 for lf in /tmp/carplay_bridge.log /tmp/cmu_listener.log /tmp/cmu_splim_listener.log \
-          /tmp/cmu_speed_debug.log /data_persist/cp-hud-mod/clock-sync-status.txt \
+          /tmp/cmu_speed_debug.log /tmp/splim_udpd_start.log /data_persist/cp-hud-mod/clock-sync-status.txt \
+          /data_persist/cp-hud-mod/ncm-link-state.txt \
           /data_persist/cp-hud-mod/build-info.txt /data_persist/cp-hud-mod/manifest.txt \
-          "${LOGDIR}/test_hud.log" "${LOGDIR}/testhud.log" \
-          "${LOGDIR}/live.log" "${LOGDIR}/live_hud_drive.log" "${LOGDIR}/live_speed_raw.log" \
-          "${LOGDIR}/cmu_speed_raw_probe.log"; do
+          "${LOGDIR}/http_diag_all.txt" "${LOGDIR}/cmu_speed_raw_probe.log"; do
     if [ -f "$lf" ]; then
         echo "--- File: $lf ($(wc -l < "$lf") lines) ---" >> "$OUT"
         tail -n 80 "$lf" >> "$OUT"
-        cp -f "$lf" "${LOGDIR}/" 2>/dev/null
+        cp -f "$lf" "${LOGDIR}/" 2>/dev/null || true
         echo "" >> "$OUT"
     fi
 done
@@ -121,25 +150,21 @@ for pf in /data_persist/splim /data_persist/nav /data_persist/splim_over; do
     fi
 done
 echo "" >> "$OUT"
-echo "MD5 Check of installed .so:" >> "$OUT"
-md5sum /data_persist/cp-hud-mod/libpatch-blmjcicarplay.so 2>/dev/null >> "$OUT"
-md5sum "${MYDIR}/libpatch-blmjcicarplay.so" 2>/dev/null >> "$OUT"
-md5sum /data_persist/cp-hud-mod/cmu_splim_listener 2>/dev/null >> "$OUT"
-md5sum "${MYDIR}/cmu_splim_listener" 2>/dev/null >> "$OUT"
-echo "" >> "$OUT"
 
 echo "==================== 8. CONFIG FILES ON CMU ====================" >> "$OUT"
 grep -n -C 3 "jciCARPLAY" /jci/sm/sm.conf 2>/dev/null >> "$OUT"
 grep -n -C 3 "jciCARPLAY" /jci/sm/sm_WCP.conf 2>/dev/null >> "$OUT"
 grep -n -C 2 "NaviSupported" /etc/devmgr_config_master.xml 2>/dev/null >> "$OUT"
-grep -n -C 3 "cmu_splim_listener" /jci/scripts/stage_wifi.sh 2>/dev/null >> "$OUT"
+ls -la /jci/scripts/stage_gap2.sh /jci/scripts/stage_wifi.sh /data_persist/splim_udpd_start.sh /tmp/.splim_udpd_start.lock /data_persist/.splim_udpd_start.lock 2>&1 >> "$OUT"
+[ -f /tmp/.splim_udpd_start.lock/pid ] && echo "tmp_lock_pid=$(cat /tmp/.splim_udpd_start.lock/pid 2>/dev/null)" >> "$OUT"
+[ -f /data_persist/.splim_udpd_start.lock/pid ] && echo "data_persist_lock_pid=$(cat /data_persist/.splim_udpd_start.lock/pid 2>/dev/null)" >> "$OUT"
+grep -n -C 3 "splim_udpd\|cmu_log_pusher\|cmu_hud_safe_singleton_hook" /jci/scripts/stage_gap2.sh /jci/scripts/stage_wifi.sh 2>/dev/null >> "$OUT"
 echo "" >> "$OUT"
 
 echo "==================== 9. KERNEL LOGS (dmesg) ====================" >> "$OUT"
 dmesg | tail -n 80 >> "$OUT" 2>&1
 
 # --- 10. AUTOMATED EVIDENCE-BASED DIAGNOSIS -------------------------------
-# Keep this separate from diag.log so a short tail cannot hide the full raw logs.
 ANALYSIS="${LOGDIR}/diagnosis.txt"
 LISTENER_LOG="${LOGDIR}/cmu_listener.log"
 BRIDGE_LOG="${LOGDIR}/carplay_bridge.log"
@@ -215,7 +240,7 @@ current_over="missing"
 [ -f /data_persist/splim_over ] && current_over=$(tr '\r\n' ' ' < /data_persist/splim_over 2>/dev/null)
 
 {
-    echo "=== AUTOMATED HUD DIAGNOSIS ==="
+    echo "=== AUTOMATED HUD DIAGNOSIS (${RELEASE_VER}) ==="
     echo "Generated: $(date)"
     echo "Listener LIMIT packets: ${limit_rx} (LIMIT 0: ${limit_zero})"
     echo "Listener NAV packets: ${nav_rx} (NAV 0 0: ${nav_idle})"
@@ -234,29 +259,21 @@ current_over="missing"
     fi
     if [ "$hud_zero" -gt 0 ] && [ "$hud_nonzero" -gt 0 ]; then
         if [ "$last_limit" -ge 5 ] && [ "$speed_max" -ge $((last_limit + 2)) ]; then
-            echo "CLASSIFICATION: OVERSPEED_BLINK_CONSISTENT_NOT_PROVEN — splim=0 alternation matches the configured overspeed blink (speed >= limit + 2 km/h), not a LIMIT-0 packet storm. Validate the BCM GetCarSpeed unit/scaling before treating it as definitive."
+            echo "CLASSIFICATION: OVERSPEED_BLINK_CONSISTENT_NOT_PROVEN"
         else
-            echo "CLASSIFICATION: SPEED_LIMIT_TOGGLE_REQUIRES_REVIEW — both zero and non-zero HUD limits were painted, but this capture lacks matching overspeed evidence."
+            echo "CLASSIFICATION: SPEED_LIMIT_TOGGLE_REQUIRES_REVIEW"
         fi
     elif [ "$hud_nonzero" -gt 0 ]; then
-        echo "CLASSIFICATION: STEADY_SPEED_LIMIT — no zero-limit HUD paint was observed."
+        echo "CLASSIFICATION: STEADY_SPEED_LIMIT"
     else
-        echo "CLASSIFICATION: NO_SPEED_LIMIT_FRAME — no non-zero HUD speed-limit frame was observed."
-    fi
-    if [ "$limit_zero" -gt 0 ] && [ "$hud_zero" -gt "$limit_zero" ]; then
-        echo "NOTE: HUD zero paints exceed received LIMIT 0 packets; inspect the overspeed flag path before blaming telemetry clearing."
-    fi
-    if [ "$nav_rx" -gt 0 ]; then
-        echo "NAVIGATION: listener received active navigation packets; repeated idle packets must be treated as state transitions, not fresh clears."
+        echo "CLASSIFICATION: NO_SPEED_LIMIT_FRAME"
     fi
 } > "$ANALYSIS"
 cat "$ANALYSIS" >> "$OUT"
 
 if [ "$OUT" = "/tmp/diag.log" ] && [ -d "$LOGDIR" ]; then
-    cp -f /tmp/diag.log "${LOGDIR}/diag.log" 2>/dev/null
+    cp -f /tmp/diag.log "${LOGDIR}/diag.log" 2>/dev/null || true
 fi
 
 sync
-echo ""
-echo "[OK] DA THU THAP LOG XONG!"
-echo "File luu tai: logs/diag.log va logs/diagnosis.txt tren USB"
+echo "[OK] Diagnostic capture complete: logs/diag.log and logs/diagnosis.txt"

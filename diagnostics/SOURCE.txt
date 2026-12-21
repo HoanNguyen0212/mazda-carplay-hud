@@ -1,0 +1,10 @@
+Bundle: Mazda_CX5_HUD_v3.7.6_H2.3.2_PURE_PASSIVE_NCM (v3.7.6-H2.3.2)
+Packaging mode: script_only_cold_boot_hardening_preserving_m3_softfp_binaries
+Listener source: cmu_splim_listener_v39_fix.c (SHA-256: e01d71701d9b196e8da029f0b9f015a358da9c9328bbb59951a308cd3095f10f)
+Pusher source: cmu_log_pusher.c (SHA-256: a52283f922df9eab4e70bd57c3d91ff2b70e4b9b47b7ddf0da07d8e659aea120)
+Known-good libpatch-blmjcicarplay.so preserved (MD5: de8fc17622f23ada836fd8b868929e03, SHA-256: 4f488c4b5f7ddd79a0c97651a7318b3d3aa798477c979345e6e9175a8d466877)
+Known-good cmu_splim_listener verified (MD5: 22583eec83ddf090f6a656721db8e845, SHA-256: 29168dcc8259ad09deda24a692047d4b549759e108b6cb43cfa0db44f6f879d8)
+Known-good cmu_log_pusher verified (MD5: 49b10652660f15023a648cdf3f004f20, SHA-256: 39d0aff5e1feaef81f7cb195cabbc2988a3f23ed9328b937e775db6d1d2ac7d0)
+Toolchain: pinned mazda/m3-toolchain (x86_64; softfp; binaries preserved byte-for-byte from v3.7.6-H2.3 on aarch64)
+Build details: Preserved byte-for-byte from verified v3.7.6-H2.3 m3-toolchain softfp build (source SHA-256 unchanged)
+No hardware flash or remote CMU/iPhone modification was performed.
